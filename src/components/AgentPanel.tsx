@@ -1,335 +1,306 @@
-import { useEffect, useMemo, useState } from 'react'
-import * as firebaseLib from '../lib/firebase'
+import { useEffect, useState } from 'react'
+import { useData } from '../lib/data'
+import { useLibrary } from '../lib/library'
 import { useAuth } from '../lib/auth'
+import { runAgent, checkAgent, resultToText, JOB_INFO, type JobKey, type AgentResult } from '../lib/agent'
 import { copyText, downloadText } from '../lib/integrations'
-import { Panel, StateBadge } from './Ui'
-import { IconCheck } from './Icons'
-
-/* firebase.ts の書き方が違っても動くように、ゆるく取り出します */
-const FB = firebaseLib as Record<string, unknown>
-const store = (FB.db ?? FB.firestore ?? FB.database ?? null) as never
-const configured = Boolean(FB.isFirebaseConfigured ?? store)
+import { Panel, ProgressBar, StateBadge, ACCENT } from './Ui'
+import { Avatar } from './Avatar'
+import { IconSparkle, IconCheck, IconArrow } from './Icons'
 
 /* ============================================================
-   自動レポート（悠真AI）
-   AIが作った文面を、一覧から選んで全文で読めます
+   AI社員に実際の仕事をさせるパネル
+   Web検索して、候補一覧と文面の下書きまで作ります
    ============================================================ */
 
-type AnyRecord = Record<string, unknown>
+const CONFIDENCE = {
+  high: ['確度：高', 'text-emerald-300 ring-emerald-400/30 bg-emerald-400/10'],
+  medium: ['確度：中', 'text-amber-300 ring-amber-400/30 bg-amber-400/10'],
+  low: ['要確認', 'text-red-300 ring-red-400/30 bg-red-400/10'],
+} as const
 
-export interface ReportRecord extends AnyRecord {
-  id: string
-  job?: string
-  title?: string
-  summary?: string
-  staff?: string
-  provider?: string
-  createdAt?: string
-}
+export function AgentPanel() {
+  const { data } = useData()
+  const { addTask } = useLibrary()
+  const { account } = useAuth()
 
-/* 項目名の日本語ラベル（知らない項目はキー名をそのまま出します） */
-const LABELS: Record<string, string> = {
-  progressed: '進んだこと',
-  progress: '進んだこと',
-  done: '進んだこと',
-  concerns: '気になること',
-  risks: '気になること',
-  issues: '気になること',
-  decisions: '判断してほしいこと',
-  judge: '判断してほしいこと',
-  today: '今日やること',
-  todo: '今日やること',
-  nextActions: '次にやること',
-  next: '次にやること',
-  highlights: '注目したいこと',
-  overdue: '期限が過ぎているもの',
-  points: '押さえておきたい点',
-  tasks: '関連タスク',
-  notes: 'メモ',
-}
-
-/* 一覧・詳細に出さない内部項目 */
-const HIDDEN = new Set([
-  'id',
-  'job',
-  'title',
-  'summary',
-  'staff',
-  'provider',
-  'createdAt',
-  'created_at',
-  'updatedAt',
-  'ts',
-  'key',
-])
-
-const JOB_LABEL: Record<string, string> = {
-  'daily-report': '日報',
-  'weekly-report': '週報',
-  'overdue-check': '期限チェック',
-}
-
-function jobOf(r: ReportRecord): string {
-  return JOB_LABEL[r.job ?? ''] ?? (r.job ? String(r.job) : 'レポート')
-}
-
-function when(iso?: string): string {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return String(iso)
-  const w = ['日', '月', '火', '水', '木', '金', '土'][d.getDay()]
-  return `${d.getMonth() + 1}/${d.getDate()}（${w}）${String(d.getHours()).padStart(2, '0')}:${String(
-    d.getMinutes(),
-  ).padStart(2, '0')}`
-}
-
-/* 中身がある項目だけを、表示できる形に整えます */
-function sectionsOf(r: ReportRecord): { label: string; lines: string[] }[] {
-  const out: { label: string; lines: string[] }[] = []
-  const order = Object.keys(LABELS)
-  const keys = [
-    ...order.filter((k) => k in r),
-    ...Object.keys(r).filter((k) => !HIDDEN.has(k) && !(k in LABELS)),
-  ]
-  const seen = new Set<string>()
-
-  keys.forEach((k) => {
-    if (seen.has(k) || HIDDEN.has(k)) return
-    seen.add(k)
-    const v = r[k]
-    let lines: string[] = []
-    if (Array.isArray(v)) {
-      lines = v
-        .map((x) =>
-          typeof x === 'string' ? x : x && typeof x === 'object' ? Object.values(x).join(' / ') : String(x),
-        )
-        .filter((x) => x.trim().length > 0)
-    } else if (typeof v === 'string' && v.trim().length > 0) {
-      lines = [v]
-    }
-    if (lines.length > 0) out.push({ label: LABELS[k] ?? k, lines })
-  })
-  return out
-}
-
-function reportToText(r: ReportRecord): string {
-  const head = [
-    `${jobOf(r)}　${when(r.createdAt)}`,
-    r.title ? `\n【${r.title}】` : '',
-    r.summary ? `\n${r.summary}` : '',
-  ].join('')
-  const body = sectionsOf(r)
-    .map((s) => `\n\n■ ${s.label}\n` + s.lines.map((x) => `・${x}`).join('\n'))
-    .join('')
-  return `${head}${body}\n\n（${r.staff ?? '悠真AI'}／${r.provider ?? 'AI'}）`
-}
-
-/* ============================================================ */
-
-export function AutoReportPanel() {
-  const { user } = useAuth()
-  const [reports, setReports] = useState<ReportRecord[]>([])
-  const [openId, setOpenId] = useState<string | null>(null)
-  const [showAll, setShowAll] = useState(false)
+  const [job, setJob] = useState<JobKey>('venue')
+  const [request, setRequest] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [step, setStep] = useState('')
+  const [result, setResult] = useState<AgentResult | null>(null)
+  const [error, setError] = useState('')
+  const [detail, setDetail] = useState('')
+  const [status, setStatus] = useState<{ ai: string[]; search: string[] } | null>(null)
   const [copied, setCopied] = useState(false)
+  const [saved, setSaved] = useState(false)
 
   useEffect(() => {
-    if (!configured || !store) return
-    let stop = () => {}
-    let alive = true
-    ;(async () => {
-      try {
-        const { collection, onSnapshot, orderBy, query, limit } = await import('firebase/firestore')
-        const q = query(collection(store, 'reports'), orderBy('createdAt', 'desc'), limit(60))
-        const un = onSnapshot(
-          q,
-          (snap) => {
-            if (!alive) return
-            setReports(snap.docs.map((d) => ({ id: d.id, ...(d.data() as AnyRecord) }) as ReportRecord))
-          },
-          () => {},
-        )
-        stop = un
-      } catch {
-        /* 読み込めないときは、何も表示しません */
-      }
-    })()
-    return () => {
-      alive = false
-      stop()
-    }
-  }, [user])
+    void checkAgent().then(setStatus)
+  }, [])
 
-  const latest = reports[0]
-  const rest = useMemo(() => reports.slice(1), [reports])
-  const current = useMemo(() => reports.find((r) => r.id === openId) ?? null, [reports, openId])
+  const info = JOB_INFO[job]
+  const staff = data.staff.find((s) => s.id === info.staffId)
 
-  const doCopy = async (r: ReportRecord) => {
-    if (await copyText(reportToText(r))) {
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 1800)
-    }
+  const run = async () => {
+    if (!request.trim() || busy) return
+    setBusy(true)
+    setError('')
+    setResult(null)
+    setSaved(false)
+
+    setStep('検索キーワードを考えています…')
+    window.setTimeout(() => setStep('Webを検索しています…'), 3000)
+    window.setTimeout(() => setStep('集めた情報を読んでまとめています…'), 9000)
+
+    const r = await runAgent(job, request.trim(), data)
+    if (r.error) {
+      setError(r.error)
+      setDetail(r.detail ?? '')
+    } else setResult(r)
+    setStep('')
+    setBusy(false)
   }
 
+  /** 結果をタスクとして登録する */
+  const saveAsTask = async () => {
+    if (!result || !staff) return
+    await addTask({
+      title: `【${result.label}】${request.trim().slice(0, 40)}の結果を確認する`,
+      assignee: staff.id,
+      status: 'todo',
+      due: '',
+      priority: 'high',
+    })
+    setSaved(true)
+  }
+
+  const searchReady = status !== null && status.search.length > 0
+
   return (
-    <>
-      <Panel title="自動レポート（悠真AI）">
-        {!latest ? (
-          <div className="text-center py-6">
-            <p className="text-[12px] text-slate-500">まだレポートがありません</p>
-            <p className="text-[10px] text-slate-600 mt-1 leading-relaxed">
-              毎朝7時に、悠真AIが前日の状況をまとめます
+    <Panel
+      title="AI社員に仕事を頼む（Web検索）"
+      action={
+        status === null ? (
+          <span className="text-[9px] text-slate-500">確認中…</span>
+        ) : searchReady ? (
+          <StateBadge text={`${status.search.join(' / ')} で検索`} />
+        ) : (
+          <StateBadge text="検索APIキー未設定" tone="warn" />
+        )
+      }
+    >
+      {!searchReady && status !== null && (
+        <p className="mb-3 text-[10px] text-amber-300/90 bg-amber-400/10 ring-1 ring-amber-400/25 rounded-lg px-3 py-2 leading-relaxed">
+          Vercelの環境変数に <b>TAVILY_API_KEY</b> または <b>BRAVE_API_KEY</b> を登録して再デプロイすると使えます。
+          両方登録すると、片方が失敗したときに自動で切り替わります。
+        </p>
+      )}
+
+      {/* 仕事の種類 */}
+      <div className="inner-grid grid grid-cols-3 gap-2 mb-2.5">
+        {(Object.keys(JOB_INFO) as JobKey[]).map((k) => {
+          const j = JOB_INFO[k]
+          const st = data.staff.find((s) => s.id === j.staffId)
+          return (
+            <button
+              key={k}
+              type="button"
+              onClick={() => {
+                setJob(k)
+                setResult(null)
+                setError('')
+              }}
+              className={`panel panel-hover p-2.5 text-center ${
+                job === k ? 'ring-1 ring-cyan-400/50' : ''
+              }`}
+            >
+              <div className="text-[16px]">{j.icon}</div>
+              <p className="text-[10px] text-slate-200 mt-1 leading-tight">{j.label}</p>
+              {st && <p className={`text-[9px] mt-0.5 ${ACCENT[st.accent].text}`}>{st.name}</p>}
+            </button>
+          )
+        })}
+      </div>
+
+      {/* 依頼内容 */}
+      <div className="flex items-start gap-2.5">
+        {staff && <Avatar name={staff.name} src={staff.avatar} accent={staff.accent} size={40} />}
+        <textarea
+          value={request}
+          onChange={(e) => setRequest(e.target.value)}
+          rows={2}
+          placeholder={info.hint}
+          aria-label="依頼内容"
+          className="flex-1 bg-night-950/70 rounded-lg px-3 py-2 text-[12px] text-slate-100 placeholder:text-slate-600 ring-1 ring-white/10 focus:ring-cyan-400/50 outline-none resize-none"
+        />
+      </div>
+
+      <button
+        type="button"
+        onClick={() => void run()}
+        disabled={busy || !request.trim() || !account.canEdit}
+        className={`mt-2 w-full py-3 rounded-xl text-[13px] flex items-center justify-center gap-2 ${busy ? 'ask-btn-busy' : 'ask-btn'}`}
+      >
+        <IconSparkle className="w-4 h-4" />
+        {busy ? '仕事中です…' : `${staff?.name ?? 'AI社員'}に依頼する`}
+      </button>
+
+      {busy && (
+        <div className="mt-2 rounded-xl px-3 py-2.5 busy-banner flex items-center gap-2">
+          <span className="text-[18px] animate-pulseDot">⏳</span>
+          <div className="flex-1">
+            <p className="text-[13px] font-bold">依頼中です</p>
+            <p className="text-[11px] opacity-90">{step}</p>
+          </div>
+        </div>
+      )}
+
+      {error && (
+        <div className="mt-2 text-[11px] text-red-300 bg-red-500/10 ring-1 ring-red-400/30 rounded-lg px-3 py-2">
+          <p>{error}</p>
+          {detail && (
+            <details className="mt-1.5">
+              <summary className="text-[10px] text-red-400/80 cursor-pointer">
+                詳しい内容を見る（原因を調べるとき用）
+              </summary>
+              <pre className="mt-1 text-[9px] text-slate-400 whitespace-pre-wrap break-all leading-relaxed">
+                {detail}
+              </pre>
+            </details>
+          )}
+        </div>
+      )}
+
+      {/* 結果 */}
+      {result && (
+        <div className="mt-3 space-y-2.5">
+          <div className="panel p-2.5">
+            <p className="text-[11px] text-slate-200 leading-relaxed">{result.summary}</p>
+            <p className="text-[9px] text-slate-600 mt-1.5">
+              検索キーワード：{result.queries.join(' / ')} ／ {result.sourceCount}件のページを確認（
+              {result.engines.join('・')}）
             </p>
           </div>
-        ) : (
-          <div className="space-y-2">
-            <button
-              type="button"
-              onClick={() => setOpenId(latest.id)}
-              className="w-full text-left panel p-2.5 hover:ring-cyan-400/40 transition"
-            >
-              <p className="flex items-center gap-2 flex-wrap">
-                <StateBadge text={jobOf(latest)} />
-                <span className="text-[9px] text-slate-500 font-num">{when(latest.createdAt)}</span>
-              </p>
-              {latest.title && (
-                <p className="text-[13px] font-bold text-cyan-200 mt-1.5 leading-snug">{latest.title}</p>
-              )}
-              {latest.summary && (
-                <p className="text-[11px] text-slate-300 mt-1 leading-relaxed line-clamp-4">{latest.summary}</p>
-              )}
-              <p className="text-[10px] text-cyan-300 mt-2">全文を読む ▸</p>
-            </button>
 
-            {rest.length > 0 && (
-              <div>
+          {/* 候補一覧 */}
+          {result.items.length > 0 && (
+            <ul className="scroll-box space-y-1.5 max-h-[420px] overflow-y-auto pr-1">
+              {result.items.map((it, i) => {
+                const c = CONFIDENCE[it.confidence ?? 'medium']
+                return (
+                  <li key={i} className="panel p-2.5">
+                    <div className="flex items-start gap-2">
+                      <span className="font-num text-[11px] text-slate-600 shrink-0">{i + 1}</span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-[12px] font-bold text-slate-100">{it.name}</p>
+                        <div className="flex flex-wrap gap-x-3 gap-y-0.5 mt-1 text-[10px] text-slate-400">
+                          {it.place && <span>{it.place}</span>}
+                          {it.capacity && <span className="font-num">{it.capacity}</span>}
+                          {it.cost && <span className="text-cyan-300">{it.cost}</span>}
+                        </div>
+                        {it.note && (
+                          <p className="text-[10px] text-slate-400 mt-1 leading-relaxed">{it.note}</p>
+                        )}
+                        {it.source && (
+                          <a
+                            href={it.source}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 mt-1 text-[9px] text-cyan-400/80 hover:text-cyan-300 truncate max-w-full"
+                          >
+                            出典を開いて確認する
+                            <IconArrow className="w-3 h-3" />
+                          </a>
+                        )}
+                      </div>
+                      <span className={`text-[9px] px-1.5 py-[2px] rounded ring-1 shrink-0 ${c[1]}`}>
+                        {c[0]}
+                      </span>
+                    </div>
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+
+          {/* 下書き */}
+          {result.draft && (
+            <div className="panel p-2.5">
+              <div className="flex items-center gap-2 mb-1.5">
+                <p className="text-[10px] text-slate-400 flex-1">文面の下書き</p>
                 <button
                   type="button"
-                  onClick={() => setShowAll((v) => !v)}
-                  className="w-full text-[10px] text-slate-400 hover:text-cyan-200 py-1.5 transition"
-                >
-                  {showAll ? '過去のレポートを閉じる ▲' : `過去のレポート ${rest.length}件を見る ▼`}
-                </button>
-                {showAll && (
-                  <ul className="space-y-1 mt-1 max-h-[280px] overflow-y-auto">
-                    {rest.map((r) => (
-                      <li key={r.id}>
-                        <button
-                          type="button"
-                          onClick={() => setOpenId(r.id)}
-                          className="w-full text-left px-2.5 py-2 rounded-lg ring-1 ring-white/10 hover:ring-cyan-400/40 hover:bg-white/[0.04] transition"
-                        >
-                          <p className="flex items-center gap-2">
-                            <span className="text-[9px] text-slate-500 font-num shrink-0">
-                              {when(r.createdAt)}
-                            </span>
-                            <span className="text-[9px] text-slate-500 shrink-0">{jobOf(r)}</span>
-                          </p>
-                          <p className="text-[11px] text-slate-200 mt-0.5 leading-snug line-clamp-2">
-                            {r.title ?? r.summary ?? '（内容なし）'}
-                          </p>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-          </div>
-        )}
-      </Panel>
-
-      {current && (
-        <div
-          className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-          onClick={() => setOpenId(null)}
-          role="presentation"
-        >
-          <div
-            className="panel w-full sm:max-w-2xl max-h-[92dvh] overflow-y-auto overscroll-contain rounded-t-2xl sm:rounded-2xl"
-            onClick={(e) => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-          >
-            <div className="sticky top-0 bg-night-950/95 backdrop-blur px-4 py-3 border-b border-white/10 flex items-center gap-2">
-              <StateBadge text={jobOf(current)} />
-              <span className="text-[10px] text-slate-500 font-num">{when(current.createdAt)}</span>
-              <button
-                type="button"
-                onClick={() => setOpenId(null)}
-                className="ml-auto text-[12px] text-slate-400 hover:text-slate-100 px-2 py-1"
-                aria-label="閉じる"
-              >
-                ✕ 閉じる
-              </button>
-            </div>
-
-            <div className="p-4 space-y-4">
-              {current.title && (
-                <h3 className="text-[17px] font-bold text-cyan-200 leading-snug">{current.title}</h3>
-              )}
-
-              {current.summary && (
-                <p className="text-[13px] text-slate-100 leading-relaxed whitespace-pre-wrap">
-                  {current.summary}
-                </p>
-              )}
-
-              {sectionsOf(current).map((s) => (
-                <div key={s.label}>
-                  <p className="text-[11px] text-slate-500 mb-1.5">{s.label}</p>
-                  <ul className="space-y-1.5">
-                    {s.lines.map((x, i) => (
-                      <li key={i} className="flex gap-2 text-[13px] text-slate-100 leading-relaxed">
-                        <IconCheck className="w-4 h-4 text-cyan-300 shrink-0 mt-0.5" />
-                        <span className="whitespace-pre-wrap">{x}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-
-              <div className="flex flex-wrap gap-2 items-center pt-2 border-t border-white/10">
-                <button
-                  type="button"
-                  onClick={() => void doCopy(current)}
-                  className={`text-[12px] px-3 py-2 rounded-lg ring-1 transition ${
+                  onClick={async () => {
+                    if (await copyText(result.draft)) {
+                      setCopied(true)
+                      window.setTimeout(() => setCopied(false), 1800)
+                    }
+                  }}
+                  className={`text-[10px] px-2 py-0.5 rounded ring-1 transition ${
                     copied
                       ? 'text-emerald-300 ring-emerald-400/40 bg-emerald-400/10'
                       : 'text-cyan-200 ring-cyan-400/40 hover:bg-cyan-400/15'
                   }`}
                 >
-                  {copied ? 'コピーしました' : '全文をコピー'}
+                  {copied ? 'コピーしました' : 'コピー'}
                 </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    downloadText(
-                      `${jobOf(current)}-${(current.createdAt ?? '').slice(0, 10)}.txt`,
-                      reportToText(current),
-                    )
-                  }
-                  className="text-[12px] px-3 py-2 rounded-lg text-slate-300 ring-1 ring-white/10 hover:ring-cyan-400/40 hover:text-cyan-200 transition"
-                >
-                  保存
-                </button>
-                <span className="ml-auto text-[10px] text-slate-500">
-                  {current.staff ?? '悠真AI'}／{current.provider ?? 'AI'}
-                </span>
               </div>
-
-              <details className="pt-1">
-                <summary className="text-[10px] text-slate-600 cursor-pointer hover:text-slate-400">
-                  元データを見る
-                </summary>
-                <pre className="mt-2 text-[10px] text-slate-500 bg-night-950/70 rounded-lg p-2.5 overflow-x-auto whitespace-pre-wrap">
-                  {JSON.stringify(current, null, 2)}
-                </pre>
-              </details>
+              <pre className="text-[11px] text-slate-200 whitespace-pre-wrap font-sans leading-relaxed max-h-[220px] overflow-y-auto">
+                {result.draft}
+              </pre>
             </div>
+          )}
+
+          {result.nextSteps.length > 0 && (
+            <div className="panel p-2.5">
+              <p className="text-[10px] text-slate-400 mb-1.5">次にやること</p>
+              <ul className="space-y-1">
+                {result.nextSteps.map((s, i) => (
+                  <li key={i} className="flex gap-1.5 text-[11px] text-slate-300">
+                    <IconCheck className="w-3.5 h-3.5 text-cyan-300 shrink-0 mt-0.5" />
+                    {s}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() =>
+                downloadText(
+                  `${result.label}-${new Date().toISOString().slice(0, 10)}.txt`,
+                  resultToText(result, request),
+                )
+              }
+              className="flex-1 py-2 rounded-lg text-[11px] text-cyan-100 bg-cyan-500/25 ring-1 ring-cyan-400/40 hover:bg-cyan-500/40 transition"
+            >
+              結果をテキストで保存
+            </button>
+            {account.canEdit && (
+              <button
+                type="button"
+                onClick={() => void saveAsTask()}
+                disabled={saved}
+                className={`px-3 py-2 rounded-lg text-[11px] ring-1 transition ${
+                  saved
+                    ? 'text-emerald-300 ring-emerald-400/40 bg-emerald-400/10'
+                    : 'text-slate-300 ring-white/10 hover:ring-cyan-400/40 hover:text-cyan-200'
+                }`}
+              >
+                {saved ? 'タスクに登録しました' : 'タスクに登録'}
+              </button>
+            )}
           </div>
+
+          <p className="text-[10px] text-amber-300/80 bg-amber-400/10 ring-1 ring-amber-400/25 rounded-lg px-3 py-2 leading-relaxed">
+            料金や連絡先は変わりやすく、閉館している場合もあります。
+            連絡する前に、必ず出典URLを開いて最新の情報をご確認ください。
+          </p>
         </div>
       )}
-    </>
+    </Panel>
   )
 }
