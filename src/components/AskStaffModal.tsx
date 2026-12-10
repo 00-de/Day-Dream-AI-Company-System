@@ -9,15 +9,27 @@ import { ProgressBar, ACCENT } from './Ui'
 import { Avatar } from './Avatar'
 import { IconSparkle, IconCheck, IconSend } from './Icons'
 import { saveRequest } from '../lib/requests'
+
 /* ============================================================
    AI社員に仕事を依頼する画面（全23人共通）
-   カードの「依頼する」ボタンから開きます
+   カードの「依頼する」ボタン、またはタスクから開きます
    ============================================================ */
 
-export function AskStaffModal({ staff, onClose }: { staff: AiStaff | null; onClose: () => void }) {
+export function AskStaffModal({
+  staff,
+  onClose,
+  initialRequest = '',
+  initialExtra = '',
+}: {
+  staff: AiStaff | null
+  onClose: () => void
+  /** タスクなどから開くとき、依頼内容を先に入れておけます */
+  initialRequest?: string
+  initialExtra?: string
+}) {
   const { data } = useData()
   const { addTask } = useLibrary()
-　const { account, user } = useAuth()
+  const { account, user } = useAuth()
 
   const [request, setRequest] = useState('')
   const [extra, setExtra] = useState('')
@@ -27,14 +39,14 @@ export function AskStaffModal({ staff, onClose }: { staff: AiStaff | null; onClo
   const [added, setAdded] = useState<string[]>([])
   const [copied, setCopied] = useState(false)
 
-  // 相手が変わったら中身をリセットします
+  // 相手が変わったら中身をリセットします（先に入れる内容があれば入れます）
   useEffect(() => {
-    setRequest('')
-    setExtra('')
+    setRequest(initialRequest)
+    setExtra(initialExtra)
     setResult(null)
     setError('')
     setAdded([])
-  }, [staff?.id])
+  }, [staff?.id, initialRequest, initialExtra])
 
   // Escキーで閉じます
   useEffect(() => {
@@ -54,7 +66,7 @@ export function AskStaffModal({ staff, onClose }: { staff: AiStaff | null; onClo
     setBusy(true)
     setError('')
     setResult(null)
-       const r = await askStaff(staff, request.trim(), extra, data)
+    const r = await askStaff(staff, request.trim(), extra, data)
     if (r.error) setError(r.error)
     else {
       setResult(r)
@@ -82,16 +94,11 @@ export function AskStaffModal({ staff, onClose }: { staff: AiStaff | null; onClo
       aria-label={`${staff.name} に依頼する`}
     >
       <div className="min-h-full flex items-start justify-center p-3 sm:p-6">
-        <div
-          className="panel w-full max-w-[720px] p-4 sm:p-5 my-4"
-          onClick={(e) => e.stopPropagation()}
-        >
+        <div className="panel w-full max-w-[720px] p-4 sm:p-5 my-4" onClick={(e) => e.stopPropagation()}>
           {/* 依頼中は、いちばん上にも表示します */}
           {busy && (
             <div className="sticky -top-4 sm:-top-5 -mx-4 sm:-mx-5 -mt-4 sm:-mt-5 mb-3 px-4 py-2 busy-banner rounded-t-xl z-10">
-              <p className="text-[13px] font-bold text-center">
-                ⏳ {staff.name}に依頼中です…
-              </p>
+              <p className="text-[13px] font-bold text-center">⏳ {staff.name}に依頼中です…</p>
             </div>
           )}
 
@@ -116,9 +123,8 @@ export function AskStaffModal({ staff, onClose }: { staff: AiStaff | null; onClo
           {/* 専用画面がある場合の案内 */}
           {special && (
             <p className="mt-3 text-[11px] text-cyan-200 bg-cyan-400/10 ring-1 ring-cyan-400/30 rounded-lg px-3 py-2 leading-relaxed">
-              {staff.name}には <b>{special.label}</b> の専用画面があります。
-              本格的に使うときは {special.where} をご利用ください。
-              ここでは、相談や簡単な依頼ができます。
+              {staff.name}には <b>{special.label}</b> の専用画面があります。 本格的に使うときは{' '}
+              {special.where} をご利用ください。 ここでは、相談や簡単な依頼ができます。
             </p>
           )}
 
@@ -181,6 +187,8 @@ export function AskStaffModal({ staff, onClose }: { staff: AiStaff | null; onClo
               </div>
             </div>
           )}
+
+          {busy && <ProgressBar value={100} accent="gradient" height={4} />}
 
           {!account.canEdit && (
             <p className="mt-2 text-[11px] text-slate-500 text-center">
@@ -323,14 +331,13 @@ export function AskStaffModal({ staff, onClose }: { staff: AiStaff | null; onClo
                     setResult(null)
                     setRequest('')
                   }}
+                  aria-label="続けて依頼する"
                   className="px-3 py-2.5 rounded-lg text-[12px] text-slate-400 ring-1 ring-white/10 hover:text-slate-100 transition"
                 >
                   <IconSend className="w-4 h-4" />
                 </button>
               </div>
-              <p className="text-[10px] text-slate-600 text-center">
-                {result.provider} が作成しました
-              </p>
+              <p className="text-[10px] text-slate-600 text-center">{result.provider} が作成しました</p>
             </div>
           )}
         </div>
